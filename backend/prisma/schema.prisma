@@ -1,0 +1,276 @@
+// ============================================================================
+// Distributed Job Scheduler - Database Schema
+// Engine: PostgreSQL | ORM: Prisma
+// ============================================================================
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+// ---------------------------------------------------------------------------
+// AUTH / TENANCY
+// ---------------------------------------------------------------------------
+
+model User {
+  id           String   @id @default(uuid())
+  email        String   @unique
+  passwordHash String
+  name         String
+  role         Role     @default(MEMBER)
+  orgId        String
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  createdAt    DateTime @default(now())
+
+  @@index([orgId])
+}
+
+enum Role {
+  ADMIN   // full org access, manage users/projects
+  MEMBER  // manage queues/jobs in assigned projects
+  VIEWER  // read-only (dashboard viewing)
+}
+
+model Organization {
+  id        String    @id @default(uuid())
+  name      String
+  createdAt DateTime  @default(now())
+  users     User[]
+  projects  Project[]
+}
+
+model Project {
+  id        String   @id @default(uuid())
+  name      String
+  orgId     String
+  org       Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  apiKey    String   @unique @default(uuid()) // for worker/service auth per project
+  createdAt DateTime @default(now())
+  queues    Queue[]
+
+  @@unique([orgId, name])
+  @@index([orgId])
+}
+
+// ---------------------------------------------------------------------------
+// QUEUES
+// ---------------------------------------------------------------------------
+
+model Queue {
+  id                String   @id @default(uuid())
+  name              String
+  projectId         String
+  project           Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  priority          Int      @default(0)        // higher = served first
+  concurrencyLimit  Int      @default(5)         // max jobs RUNNING at once for this queue
+  isPaused          Boolean  @default(false)
+
+  retryPolicyId     String?
+  retryPolicy       RetryPolicy? @relation(fields: [retryPolicyId], references: [id])
+
+  visibilityTimeoutSec Int   @default(300)  // if a claimed job isn't completed/heartbeated within this, it's reclaimed
+
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  jobs              Job[]
+  scheduledJobs      ScheduledJob[]
+
+  @@unique([projectId, name])
+  @@index([projectId])
+}
+
+model RetryPolicy {
+  id            String   @id @default(uuid())
+  name          String
+  strategy      RetryStrategy @default(EXPONENTIAL)
+  maxAttempts   Int      @default(5)
+  baseDelaySec  Int      @default(30)   // initial delay
+  maxDelaySec   Int      @default(3600) // cap for backoff growth
+  multiplier    Float    @default(2.0)  // used for EXPONENTIAL; LINEAR uses it as the increment factor
+  queues        Queue[]
+  jobs          Job[]
+}
+
+enum RetryStrategy {
+  FIXED        // same delay every retry
+  LINEAR       // delay = base + (attempt * multiplier)
+  EXPONENTIAL  // delay = min(base * multiplier^attempt, maxDelay)
+}
+
+// ---------------------------------------------------------------------------
+// JOBS
+// ---------------------------------------------------------------------------
+
+model Job {
+  id              String     @id @default(uuid())
+  queueId         String
+  queue           Queue      @relation(fields: [queueId], references: [id], onDelete: Cascade)
+
+  type            String     // handler name, e.g. "send_email", "generate_report"
+  payload         Json
+  jobKind         JobKind    @default(IMMEDIATE)
+
+  status          JobStatus  @default(QUEUED)
+  priority        Int        @default(0)       // per-job override; effective priority = queue.priority*1000 + this
+
+  runAt           DateTime   @default(now())    // for delayed/scheduled jobs; NULL-equivalent = now for immediate
+  batchId         String?                        // groups jobs submitted together
+  parentJobId     String?                        // for workflow-style dependency (bonus)
+  parent          Job?       @relation("JobDeps", fields: [parentJobId], references: [id])
+  children        Job[]      @relation("JobDeps")
+
+  idempotencyKey  String?    // caller-supplied; used to dedupe retried submissions
+  maxAttempts     Int        @default(5)
+  attemptCount    Int        @default(0)
+
+  retryPolicyId   String?
+  retryPolicy     RetryPolicy? @relation(fields: [retryPolicyId], references: [id])
+
+  claimedBy       String?    // worker id currently holding the lock
+  claimedAt       DateTime?
+  lockExpiresAt   DateTime?  // visibility timeout — job reclaimable after this if not completed
+
+  scheduledJobId  String?    // set if this job instance was spawned by a recurring ScheduledJob
+  scheduledJob    ScheduledJob? @relation(fields: [scheduledJobId], references: [id])
+
+  createdAt       DateTime   @default(now())
+  updatedAt       DateTime   @updatedAt
+  startedAt       DateTime?
+  completedAt     DateTime?
+
+  executions      JobExecution[]
+  logs            JobLog[]
+  dlqEntry        DeadLetterEntry?
+
+  // Composite index is the single most important index in the schema:
+  // the worker's claim query filters exactly on these columns.
+  @@index([queueId, status, runAt])
+  @@index([status, lockExpiresAt])
+  @@index([batchId])
+  @@unique([queueId, idempotencyKey])
+}
+
+enum JobKind {
+  IMMEDIATE
+  DELAYED
+  SCHEDULED   // one-off, run at a specific future timestamp (uses runAt)
+  RECURRING   // generated from a ScheduledJob cron definition
+  BATCH
+}
+
+enum JobStatus {
+  QUEUED       // eligible to be claimed once runAt <= now
+  SCHEDULED    // waiting for runAt in the future (delayed/scheduled/recurring)
+  CLAIMED      // a worker has locked it, about to run
+  RUNNING      // actively executing
+  COMPLETED
+  FAILED       // attempt failed, will retry if attempts remain
+  DEAD         // permanently failed, moved to DLQ
+  CANCELLED
+}
+
+// One row per cron-based recurring definition. Jobs table gets a new Job row per firing.
+model ScheduledJob {
+  id            String   @id @default(uuid())
+  queueId       String
+  queue         Queue    @relation(fields: [queueId], references: [id], onDelete: Cascade)
+  name          String
+  cronExpr      String   // standard 5-field cron
+  type          String   // job type/handler to invoke on each firing
+  payload       Json
+  isActive      Boolean  @default(true)
+  nextRunAt     DateTime
+  lastRunAt     DateTime?
+  createdAt     DateTime @default(now())
+
+  generatedJobs Job[]
+
+  @@index([isActive, nextRunAt])
+}
+
+// ---------------------------------------------------------------------------
+// EXECUTION HISTORY / OBSERVABILITY
+// ---------------------------------------------------------------------------
+
+// One row per *attempt*. Job.attemptCount mirrors count(executions).
+model JobExecution {
+  id           String   @id @default(uuid())
+  jobId        String
+  job          Job      @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  attemptNo    Int
+  workerId     String
+  worker       Worker   @relation(fields: [workerId], references: [id])
+  status       JobStatus
+  startedAt    DateTime @default(now())
+  finishedAt   DateTime?
+  durationMs   Int?
+  errorMessage String?
+  errorStack   String?
+
+  @@index([jobId])
+  @@index([workerId])
+}
+
+model JobLog {
+  id        String   @id @default(uuid())
+  jobId     String
+  job       Job      @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  level     String   // info | warn | error
+  message   String
+  createdAt DateTime @default(now())
+
+  @@index([jobId, createdAt])
+}
+
+model DeadLetterEntry {
+  id           String   @id @default(uuid())
+  jobId        String   @unique
+  job          Job      @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  reason       String
+  finalPayload Json
+  movedAt      DateTime @default(now())
+  resolved     Boolean  @default(false) // marked true once manually retried/dismissed
+}
+
+// ---------------------------------------------------------------------------
+// WORKERS
+// ---------------------------------------------------------------------------
+
+model Worker {
+  id            String   @id @default(uuid())
+  hostname      String
+  pid           Int
+  status        WorkerStatus @default(ONLINE)
+  queuesWatched String[]  // queue IDs this worker polls
+  startedAt     DateTime  @default(now())
+  stoppedAt     DateTime?
+
+  heartbeats    WorkerHeartbeat[]
+  executions    JobExecution[]
+
+  @@index([status])
+}
+
+enum WorkerStatus {
+  ONLINE
+  DRAINING   // graceful shutdown in progress, finishing current jobs
+  OFFLINE
+}
+
+model WorkerHeartbeat {
+  id            String   @id @default(uuid())
+  workerId      String
+  worker        Worker   @relation(fields: [workerId], references: [id], onDelete: Cascade)
+  activeJobs    Int      @default(0)
+  cpuLoad       Float?
+  memMb         Float?
+  createdAt     DateTime @default(now())
+
+  @@index([workerId, createdAt])
+}

@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Scheduler Console</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<style>
+  :root{
+    --bg:#0b0e14; --panel:#11151d; --panel-2:#161b25; --border:#232936;
+    --text:#d7dce3; --muted:#7b8494; --accent:#5fd0a5; --accent-dim:#2c5c49;
+    --amber:#e0a03c; --red:#e0645c; --blue:#5b9fe0; --mono: 'SF Mono', 'Consolas', monospace;
+  }
+  *{box-sizing:border-box;}
+  body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,Segoe UI,Roboto,sans-serif;font-size:14px;}
+  .topbar{display:flex;align-items:center;justify-content:space-between;padding:10px 20px;border-bottom:1px solid var(--border);background:var(--panel);}
+  .brand{font-family:var(--mono);font-weight:700;letter-spacing:0.5px;color:var(--accent);}
+  .brand span{color:var(--muted);font-weight:400;}
+  #authBox input{background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:6px 8px;border-radius:4px;margin-right:6px;}
+  button{background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:6px 12px;border-radius:4px;cursor:pointer;font-size:13px;}
+  button:hover{border-color:var(--accent);color:var(--accent);}
+  button.primary{background:var(--accent-dim);border-color:var(--accent);color:var(--accent);}
+  .layout{display:grid;grid-template-columns:220px 1fr;min-height:calc(100vh - 49px);}
+  .sidebar{border-right:1px solid var(--border);padding:16px;background:var(--panel);}
+  .sidebar h4{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:1px;margin:16px 0 8px;}
+  .sidebar select, .sidebar .item{width:100%;background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:6px 8px;border-radius:4px;margin-bottom:6px;}
+  .navlink{display:block;padding:7px 10px;border-radius:4px;color:var(--muted);cursor:pointer;margin-bottom:2px;}
+  .navlink.active, .navlink:hover{background:var(--panel-2);color:var(--accent);}
+  .main{padding:20px;}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:20px;}
+  .card{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:14px;}
+  .card .num{font-family:var(--mono);font-size:26px;font-weight:700;}
+  .card .label{color:var(--muted);font-size:12px;margin-top:4px;}
+  table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--border);border-radius:8px;overflow:hidden;}
+  th,td{padding:9px 12px;text-align:left;border-bottom:1px solid var(--border);font-size:13px;}
+  th{color:var(--muted);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:0.5px;background:var(--panel-2);}
+  tr:last-child td{border-bottom:none;}
+  .badge{padding:2px 8px;border-radius:10px;font-size:11px;font-family:var(--mono);display:inline-block;}
+  .b-QUEUED{background:#2c3a5c;color:var(--blue);}
+  .b-SCHEDULED{background:#3a3455;color:#a586e0;}
+  .b-CLAIMED,.b-RUNNING{background:#4a3d1f;color:var(--amber);}
+  .b-COMPLETED{background:#1f4a38;color:var(--accent);}
+  .b-FAILED{background:#4a2f1f;color:#e08b5c;}
+  .b-DEAD{background:#4a1f24;color:var(--red);}
+  .b-CANCELLED{background:#2a2a2a;color:var(--muted);}
+  .b-ONLINE{background:#1f4a38;color:var(--accent);}
+  .b-DRAINING{background:#4a3d1f;color:var(--amber);}
+  .b-OFFLINE{background:#2a2a2a;color:var(--muted);}
+  .toolbar{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;align-items:center;}
+  .toolbar select, .toolbar input{background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:6px 8px;border-radius:4px;}
+  .panel-title{font-size:16px;font-weight:600;margin-bottom:14px;}
+  .modal-bg{position:fixed;inset:0;background:rgba(0,0,0,0.6);display:flex;align-items:center;justify-content:center;z-index:50;}
+  .modal{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:20px;width:640px;max-height:80vh;overflow:auto;}
+  .modal h3{margin-top:0;}
+  .log-line{font-family:var(--mono);font-size:12px;padding:4px 0;border-bottom:1px dashed var(--border);}
+  .log-error{color:var(--red);}
+  .log-info{color:var(--muted);}
+  .muted{color:var(--muted);}
+  .hidden{display:none !important;}
+  .pill-row{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;}
+  a.link{color:var(--blue);cursor:pointer;}
+  .pager{display:flex;gap:8px;align-items:center;margin-top:10px;}
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="brand">⛭ SCHEDULER <span>/ console</span></div>
+  <div id="authBox">
+    <span id="loginForm">
+      <input id="email" placeholder="email" />
+      <input id="password" placeholder="password" type="password" />
+      <button onclick="login()">Log in</button>
+      <button onclick="showRegister()">Register org</button>
+    </span>
+    <span id="regForm" class="hidden">
+      <input id="orgName" placeholder="org name" />
+      <input id="regName" placeholder="your name" />
+      <input id="regEmail" placeholder="email" />
+      <input id="regPassword" placeholder="password" type="password" />
+      <button onclick="register()">Create</button>
+    </span>
+    <span id="whoami" class="hidden muted" style="margin-left:10px;"></span>
+    <button id="logoutBtn" class="hidden" onclick="logout()">Log out</button>
+  </div>
+</div>
+
+<div class="layout hidden" id="appLayout">
+  <div class="sidebar">
+    <h4>Project</h4>
+    <select id="projectSelect" onchange="onProjectChange()"></select>
+    <button style="width:100%;margin-top:6px;" onclick="promptNewProject()">+ New project</button>
+
+    <h4>View</h4>
+    <div class="navlink active" data-view="overview" onclick="setView('overview')">Overview</div>
+    <div class="navlink" data-view="queues" onclick="setView('queues')">Queues</div>
+    <div class="navlink" data-view="jobs" onclick="setView('jobs')">Job Explorer</div>
+    <div class="navlink" data-view="workers" onclick="setView('workers')">Workers</div>
+    <div class="navlink" data-view="dlq" onclick="setView('dlq')">Dead Letter Queue</div>
+
+    <h4>Live</h4>
+    <label class="muted"><input type="checkbox" id="pollToggle" checked onchange="toggleRealtime()"/> Auto-refresh (3s)</label>
+  </div>
+
+  <div class="main">
+    <div id="view-overview"></div>
+    <div id="view-queues" class="hidden"></div>
+    <div id="view-jobs" class="hidden"></div>
+    <div id="view-workers" class="hidden"></div>
+    <div id="view-dlq" class="hidden"></div>
+  </div>
+</div>
+
+<div id="modalRoot"></div>
+
+<script src="app.js"></script>
+</body>
+</html>
